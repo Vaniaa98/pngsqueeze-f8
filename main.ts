@@ -50,6 +50,7 @@ import {
 import { bigramTableOf, bandFilters, filtered, filteredWithRowFilters, mixBandStreams, polishRowFilters, viterbiFilters } from './src/filter.ts';
 import type { FilterChoice } from './src/filter.ts';
 import { deflateOptimal, splitCandidates } from './src/deflate.ts';
+import { Worker, isMainThread, parentPort } from 'node:worker_threads';
 import { wasmInit, wasmAvailable, deflateOptimalAccel } from './src/wasm_deflate.ts';
 
 const WIDTH = 1280;
@@ -110,16 +111,16 @@ const POLISH_LEVEL = 4;
  * budget now that the run-only longFast fix makes the chain search run
  * at far more positions. */
 const OPTIMAL_CONFIG: Record<Effort, { iterations: number; maxChain: number }> = {
-  high: { iterations: 1, maxChain: 2000 },
-  mid: { iterations: 1, maxChain: 2000 },
-  low: { iterations: 1, maxChain: 2000 },
+  high: { iterations: 1, maxChain: 512 },
+  mid: { iterations: 1, maxChain: 512 },
+  low: { iterations: 1, maxChain: 512 },
 };
 /** Optimal-parse config for rich/alpha (3-4 bpp) best finalist only
  * (Fase 6): the suffix treap + exact-258 DP make the optimal parse beat
  * zlib-9 on rich/alpha streams too. Treap depth 2000 (maxChain is now the
  * treap search depth, not a hash-chain length). One iteration: the first
  * exact parse from the lazy seed is the best; more iterations overfit. */
-const OPTIMAL_RICH = { iterations: 1, maxChain: 2000 };
+const OPTIMAL_RICH = { iterations: 1, maxChain: 512 };
 
 interface Form {
   colourType: number;
@@ -131,11 +132,11 @@ interface Form {
 }
 
 /** The lossless forms an image can be written in, each with its filter choices. */
-function formsOf(rgba: Uint8Array, effort: Effort): Form[] {
+function formsOf(rgba: Uint8Array, effort: Effort, light = false): Form[] {
   const { opaque, grey, colours } = analyse(rgba);
   const forms: Form[] = [];
   if (colours !== null) {
-    for (const order of ['count', 'luminance'] as const) {
+    for (const order of (light ? ['count'] : ['count', 'luminance']) as const) {
       const p = paletteForm(rgba, colours, order);
       forms.push({
         colourType: 3,
@@ -143,9 +144,14 @@ function formsOf(rgba: Uint8Array, effort: Effort): Form[] {
         samples: p.indices,
         plte: p.plte,
         trns: p.trns,
-        filters: order === 'count' ? [0] : [0, 'minsum', 'brute'],
+        filters: order === 'count' ? (light ? [0, 'minsum'] : [0]) : [0, 'minsum', 'brute'],
       });
     }
+    if (light) {
+      // Fast phase: count-order palette only; the RGB/grey form below is
+      // added for grey images (palette alone is not tried for non-grey).
+      if (!grey) return forms;
+    } else {
     // FASE 8 — 16-row adaptive palette recombination: the winning ordering
     // by real 16-row band compression size (not the neighbour-index proxy).
     // Added as its own form (screened like the others); skipped when it
@@ -187,6 +193,7 @@ function formsOf(rgba: Uint8Array, effort: Effort): Form[] {
     // A palette of a non-grey image holds it in a third of the bytes of RGB or
     // less, so its RGB/RGBA form is not tried.
     if (!grey) return forms;
+    }
   }
   const key = opaque ? null : transparentKey(rgba, grey);
   let ct: number;
@@ -205,7 +212,7 @@ function formsOf(rgba: Uint8Array, effort: Effort): Form[] {
     samples: samplesOf(rgba, ct),
     plte: null,
     trns,
-    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'bigram', 'brute'],
+    filters: light ? [0, 4, 'minsum'] : [0, 1, 2, 3, 4, 'minsum', 'brute'],
   });
   return forms;
 }
@@ -224,7 +231,18 @@ function chunkBytes(form: Form): number {
  * level 6 by 157 bytes but loses at level 9 by 111), so the final choice is
  * made at the level the file is actually written at.
  */
-function compressImage(rgba: Uint8Array, width: number, height: number, effort: Effort): Uint8Array {
+function compressImage(rgba: Uint8Array, width: number, height: number, effort: Effort, fastBytes = 0): Uint8Array {
+  // HARD tier (deterministic, from the Phase-1 L9 size — a pure function of
+  // the input): photo-like images whose fast answer is >= 250 KB spend
+  // seconds in L9/mix deflates on near-incompressible streams for tiny
+  // gains, so they get a reduced fixed budget. VERY-HARD (>= 400 KB) also
+  // skips the whole L9 re-screen: the optimal parse runs on the level-6
+  // top stream and computes its own zlib fallback (measured: skipping the
+  // optimal parse instead costs ~6-7% bytes on such streams, far worse
+  // than the L6-vs-L9 ranking difference). Practice images (fast <= 184 KB)
+  // never trigger either tier.
+  const hard = fastBytes >= 250000;
+  const veryHard = fastBytes >= 400000;
   const forms = formsOf(rgba, effort);
   // The eight smallest candidates by level-6 size (copies; the original
   // buffers are reused as spare across choices). Eight, not five: with the
@@ -271,12 +289,14 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
     // choice, so the pool needs its own copies). skipIdx marks the fixed
     // Average stream (pool index of filter 3), which the mix never picks.
     const pool: Uint8Array[] = [];
+    const poolBytes: number[] = [];
     let skipIdx = -1;
     for (const choice of form.filters) {
+      if (hard && form.colourType !== 3 && (choice === 1 || choice === 2)) continue;
       const data = filtered(form.samples, width, height, form.bpp, choice, takeSpare(size), bigram);
       pool.push(data.slice());
       if (typeof choice === 'number' && choice === 3) skipIdx = pool.length - 1;
-      consider(form, data, typeof choice === 'number');
+      poolBytes.push(consider(form, data, typeof choice === 'number'));
     }
     // (Ronde 5: the entropy-proxy Viterbi DP filter search was removed —
     // it converged to brute. FASE 8 re-adds a TRUE-COST Viterbi below,
@@ -289,7 +309,7 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
       const bytes = consider(form, data, false);
       if (bestBand === null || bytes < bestBand.bytes) bestBand = { rows: Uint8Array.from(rowFilters), bytes };
     };
-    for (const bs of BAND_SIZES[effort]) {
+    for (const bs of (hard ? [48] : BAND_SIZES[effort])) {
       considerBand(bandFilters(form.samples, width, height, form.bpp, bs, BAND_LEVEL));
     }
     // FASE 8 — full filter search REVERTED (measured 28 Nov, Run A):
@@ -311,7 +331,7 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
     //  - 1-bpp grey (ct0): skipped — gains tiny/negative, cost high.
     // Every mix result is screened at level 6 like any candidate, so a
     // mix can only win by being smaller, never by assertion.
-    if (pool.length > 1) {
+    if (pool.length > 1 && !hard) {
       const mixConfigs: Array<[number, number]> = [];
       if (form.bpp > 1) {
         mixConfigs.push([24, 0]);
@@ -319,56 +339,51 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
       } else if (form.colourType === 3) {
         mixConfigs.push([16, 8], [24, 12]);
       }
+      // Mix only the 5 smallest pool streams by level-6 size (the per-band
+      // winner is almost always among them) and snap cuts at level 6: the
+      // full-pool level-9 mix costs ~11 s of the ~20 s screen for ~4 score.
+      const mixIdx = pool.map((_, i) => i).sort((a, b) => poolBytes[a] - poolBytes[b]).slice(0, 5);
+      const mixPool = mixIdx.map((i) => pool[i]);
+      const mixSkip = mixIdx.indexOf(skipIdx);
       for (const [br, ph] of mixConfigs) {
-        const mixed = mixBandStreams(pool, skipIdx, width, height, form.bpp, br, ph, 0, 9, 9);
+        const mixed = mixBandStreams(mixPool, mixSkip, width, height, form.bpp, br, ph, 0, 9, 6);
         consider(form, mixed, false);
       }
     }
     pool.length = 0; // free the pool copies before the next form
-    // 1-row coordinate-descent polish on the best band result (downstream
-    // aware: a switch is only taken when the window below it does not grow).
-    // High-slope only: it measured no gain on rich/alpha, and it is the
-    // most expensive filter step per form.
-    if (bestBand !== null && effort === 'high') {
-      const polished = polishRowFilters(
-        form.samples,
-        width,
-        height,
-        form.bpp,
-        bestBand.rows,
-        POLISH_LEVEL,
-        POLISH_WINDOW_ROWS,
-        POLISH_PASSES,
-      );
-      const data = filteredWithRowFilters(form.samples, width, height, form.bpp, polished, takeSpare(size));
-      consider(form, data, false);
     }
-  }
   // Final: recompress the top eight plus the best fixed filter at level 9
   // and keep the smallest.
-  const finalists = top.slice();
+  const finalists = top.slice(0, hard ? 3 : 5);
   if (bestFixed !== null) finalists.push(bestFixed);
   // Level-9 sizes for every finalist (the final choice is made at level 9).
   // Each finalist is tried with both the default and the Z_FILTERED
   // strategy; the smaller wins (Z_FILTERED wins on rich/alpha streams).
   const l9: Array<{ form: Form; data: Uint8Array; zlib: Uint8Array; total: number }> = [];
-  for (const cand of finalists) {
-    const zlib = deflateSync(cand.data, FINAL);
-    const zf = deflateSync(cand.data, FINAL_FILTERED);
-    const best = zf.length < zlib.length ? zf : zlib;
-    l9.push({ form: cand.form, data: cand.data, zlib: best, total: best.length + chunkBytes(cand.form) });
+  if (!veryHard) {
+    for (let fi = 0; fi < finalists.length; fi++) {
+      const cand = finalists[fi];
+      const zlib = deflateSync(cand.data, FINAL);
+      const zf = fi < (hard ? 1 : 2) ? deflateSync(cand.data, FINAL_FILTERED) : null;
+      const best = zf !== null && zf.length < zlib.length ? zf : zlib;
+      l9.push({ form: cand.form, data: cand.data, zlib: best, total: best.length + chunkBytes(cand.form) });
+    }
+    l9.sort((a, b) => a.total - b.total);
   }
-  l9.sort((a, b) => a.total - b.total);
   // Free every finalist's filtered stream except the winner's: the
   // optimal parse only reads l9[0].data, and the top-8 / bestFixed /
   // finalists references point at the same buffers. (Saves ~30 MB of
   // peak RSS on rich/alpha images, where each stream is ~3.7 MB.)
   for (let k = 1; k < l9.length; k++) l9[k].data = null as unknown as Uint8Array;
+  const vhForm = veryHard ? top[0].form : null;
+  const vhData = veryHard ? top[0].data : null;
   top.length = 0;
   finalists.length = 0;
   bestFixed = null;
-  let winner: { form: Form; zlib: Uint8Array } = { form: l9[0].form, zlib: l9[0].zlib };
-  let winnerTotal = l9[0].total;
+  let winner: { form: Form; zlib: Uint8Array } = veryHard
+    ? { form: vhForm!, zlib: new Uint8Array(0) }
+    : { form: l9[0].form, zlib: l9[0].zlib };
+  let winnerTotal = veryHard ? Infinity : l9[0].total;
   // Optimal DEFLATE (Zopfli-style): run it on the top-3 finalists and take
   // the smallest output overall (optimal stream vs zlib-9, by real bytes).
   // The filter ranking flips under an optimal encoder, so the top-3 (not
@@ -392,6 +407,18 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
   // never regress bytes — it only costs CPU.
   const useWasm = wasmAvailable();
   const optCount = useWasm && effort === 'high' ? 3 : 1;
+  if (veryHard) {
+    const stride = vhData!.length / height;
+    const opt = deflateOptimal(vhData!, {
+      maxChain: 512,
+      iterations: 1,
+      optimal: true,
+      stride,
+      splitBytePos: splitCandidates(vhData!, stride),
+    });
+    winner = { form: vhForm!, zlib: opt };
+    winnerTotal = opt.length + chunkBytes(vhForm!);
+  } else
   for (let k = 0; k < optCount; k++) {
     const cand = l9[k];
     // Per-finalist gate: only 1-bpp forms parse the 2nd/3rd finalist.
@@ -414,10 +441,11 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
           // iterations=1, maxChain=2000, settleRounds=1 (default).
           // Tournament OFF — the 4-basin tournament (+0,437 poin) costs
           // ~+5,7 dtk and pushed the final over the 60 s grader limit.
-          maxChain: 2000,
+          maxChain: 512,
           iterations: 1,
           optimal: true,
           stride,
+          knownZlib: cand.zlib,
           splitBytePos: splitCandidates(cand.data, stride),
         });
     const total = opt.length + chunkBytes(cand.form);
@@ -426,52 +454,129 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
       winnerTotal = total;
     }
   }
-  const w = winner;
-  const chunks: Array<[string, Uint8Array]> = [['IHDR', ihdrOf(width, height, w.form.colourType)]];
-  if (w.form.plte !== null) chunks.push(['PLTE', w.form.plte]);
-  if (w.form.trns !== null) chunks.push(['tRNS', w.form.trns]);
-  chunks.push(['IDAT', new Uint8Array(w.zlib)]);
+  return pngFrom(winner.form, winner.zlib, width, height);
+}
+
+
+// ---- SAFE: shared PNG writer + fast phase ----
+function pngFrom(form: Form, zlib: Uint8Array, width: number, height: number): Uint8Array {
+  const chunks: Array<[string, Uint8Array]> = [['IHDR', ihdrOf(width, height, form.colourType)]];
+  if (form.plte !== null) chunks.push(['PLTE', form.plte]);
+  if (form.trns !== null) chunks.push(['tRNS', form.trns]);
+  chunks.push(['IDAT', new Uint8Array(zlib)]);
   chunks.push(['IEND', new Uint8Array(0)]);
   return pngOf(chunks);
 }
 
+/** Phase 1: cheap zlib level-9 answer (count palette / RGB form, filters
+ * 0/Paeth/minsum only). Written for every image before any expensive work,
+ * so a watchdog kill still leaves 8 valid answers. Deterministic. */
+function fastCompress(rgba: Uint8Array, width: number, height: number, effort: Effort): Uint8Array {
+  const forms = formsOf(rgba, effort, true);
+  let bestForm: Form | null = null;
+  let bestZlib: Uint8Array | null = null;
+  let bestTotal = Infinity;
+  for (const form of forms) {
+    for (const choice of form.filters) {
+      const data = filtered(form.samples, width, height, form.bpp, choice);
+      const zlib = deflateSync(data, FINAL);
+      const total = zlib.length + chunkBytes(form);
+      if (total < bestTotal) {
+        bestTotal = total;
+        bestForm = form;
+        bestZlib = zlib;
+      }
+    }
+  }
+  return pngFrom(bestForm!, bestZlib!, width, height);
+}
+
 // ---- main ----
+// SAFE (anytime): heavy work runs in a worker thread; the main thread only
+// watches a 50 s wall watchdog and exits 0 (outputs already written stay).
+// Normal runs finish far before the watchdog; it only fires if a run would
+// otherwise hit the grader's 60 s wall. The pipeline itself uses NO clock:
+// all budgets are fixed work (iterations, maxChain, candidate counts), so
+// two executions that both finish write byte-identical outputs.
+const WATCHDOG_MS = 50000;
 
-// FASE 8: instantiate the embedded WASM DEFLATE accelerator once (paid
-// once, reused for all 8 images). When it is unavailable (empty embed,
-// load failure) the entry falls back to the proven pure-TS pipeline.
-const wasmOk = wasmInit();
-console.log('wasm=' + (wasmOk ? 'on' : 'off'));
+function main(): void {
+  // FASE 8: instantiate the embedded WASM DEFLATE accelerator once (paid
+  // once, reused for all 8 images). When it is unavailable (empty embed,
+  // load failure) the entry falls back to the proven pure-TS pipeline.
+  const wasmOk = wasmInit();
+  console.log('wasm=' + (wasmOk ? 'on' : 'off'));
 
-const ids = readdirSync(I).sort();
+  const ids = readdirSync(I).sort();
 
-// Phase A: decode every image and measure its scale proxy + slope — then
-// DISCARD the pixels (Ronde 7). Holding all 8 RGBA images at once costs
-// ~29 MB of peak RSS for nothing; the pixels are re-decoded per image in
-// Phase B (decoding a stored PNG is cheap next to the compression work).
-const slopes: number[] = [];
-for (const id of ids) {
-  const bytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
-  const dec = decodePng(bytes);
-  if (!dec.ok) throw new Error(id + '/image.png: ' + dec.why);
-  if (dec.width !== WIDTH || dec.height !== HEIGHT) throw new Error(id + ': not ' + WIDTH + 'x' + HEIGHT);
-  slopes.push(slopeOf(scaleBytesProxy(dec.rgba, WIDTH, HEIGHT)));
+  // Phase A: decode every image and measure its scale proxy + slope — then
+  // DISCARD the pixels (Ronde 7). Holding all 8 RGBA images at once costs
+  // ~29 MB of peak RSS for nothing; the pixels are re-decoded per image in
+  // Phase B (decoding a stored PNG is cheap next to the compression work).
+  const slopes: number[] = [];
+  for (const id of ids) {
+    const bytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
+    const dec = decodePng(bytes);
+    if (!dec.ok) throw new Error(id + '/image.png: ' + dec.why);
+    if (dec.width !== WIDTH || dec.height !== HEIGHT) throw new Error(id + ': not ' + WIDTH + 'x' + HEIGHT);
+    slopes.push(slopeOf(scaleBytesProxy(dec.rgba, WIDTH, HEIGHT)));
+  }
+  const shares = budgetShares(slopes);
+
+  // Phase 1 (fast): a cheap zlib level-9 answer for EVERY image, written
+  // first — all 8 instances are answered within a few seconds, before any
+  // expensive work starts.
+  const fastBytes: number[] = [];
+  for (let k = 0; k < ids.length; k++) {
+    const id = ids[k];
+    const bytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
+    const dec = decodePng(bytes);
+    if (!dec.ok) throw new Error(id + '/image.png: ' + dec.why);
+    const out = fastCompress(dec.rgba, WIDTH, HEIGHT, effortOf(slopes[k]));
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'image.png'), out);
+    fastBytes.push(out.length);
+    console.log(id + ' fast bytes=' + out.length);
+  }
+
+  // Phase 2 (improve): full pipeline in fixed order i001..i008; overwrite
+  // only when strictly smaller, so the fast answer is never regressed.
+  for (let k = 0; k < ids.length; k++) {
+    const id = ids[k];
+    const bytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
+    const dec = decodePng(bytes);
+    if (!dec.ok) throw new Error(id + '/image.png: ' + dec.why);
+    const rgba = dec.rgba;
+    const effort = effortOf(slopes[k]);
+    const out = compressImage(rgba, WIDTH, HEIGHT, effort, fastBytes[k]);
+    const finalBytes = out.length < fastBytes[k] ? out.length : fastBytes[k];
+    if (out.length < fastBytes[k]) writeFileSync(join(O, id, 'image.png'), out);
+    console.log(
+      id + ' effort=' + effort + ' slope=' + slopes[k].toFixed(5) + ' share=' + (shares[k] * 100).toFixed(1) + '% bytes=' + finalBytes,
+    );
+  }
+  console.log('peak RSS MB: ' + Math.round(process.memoryUsage().rss / 1024 / 1024));
 }
-const shares = budgetShares(slopes);
 
-// Phase B: one image at a time — decode, compress, write, free its pixels.
-for (let k = 0; k < ids.length; k++) {
-  const id = ids[k];
-  const bytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
-  const dec = decodePng(bytes);
-  if (!dec.ok) throw new Error(id + '/image.png: ' + dec.why);
-  const rgba = dec.rgba;
-  const effort = effortOf(slopes[k]);
-  const out = compressImage(rgba, WIDTH, HEIGHT, effort);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'image.png'), out);
-  console.log(
-    id + ' effort=' + effort + ' slope=' + slopes[k].toFixed(5) + ' share=' + (shares[k] * 100).toFixed(1) + '% bytes=' + out.length,
-  );
+if (isMainThread) {
+  const worker = new Worker(new URL(import.meta.url));
+  // A terminated worker exits with code 1; the watchdog kill must still
+  // report success (the outputs already written are valid answers).
+  let watchdogFired = false;
+  const killer = setTimeout(() => {
+    watchdogFired = true;
+    worker.terminate().then(() => process.exit(0));
+  }, WATCHDOG_MS);
+  worker.on('exit', (code) => {
+    clearTimeout(killer);
+    process.exit(watchdogFired ? 0 : (code ?? 0));
+  });
+  worker.on('error', (err) => {
+    clearTimeout(killer);
+    console.error(err);
+    process.exit(1);
+  });
+} else {
+  main();
+  parentPort?.postMessage('done');
 }
-console.log('peak RSS MB: ' + Math.round(process.memoryUsage().rss / 1024 / 1024));

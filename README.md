@@ -20,16 +20,17 @@ chunks IHDR/PLTE/tRNS/IDAT/IEND only, valid CRC-32, exactly one zlib stream.
   verified on real 16-row band compression size.
 - **Optimal DEFLATE:** suffix-treap LZ77 match finder (32 KiB window,
   exact lengths 3..258, Pareto distance collapse) + exact-258 shortest-path
-  DP with fixed literal-heavy F-16 cost model, dual-basin tournament
-  (iterations 4, maxChain 512, settleRounds 2) and run-aware block split.
+  DP with fixed literal-heavy F-16 cost model, Ronde 8 single parse
+  (iterations 1, maxChain 2000) and run-aware block split.
 - **Deterministic:** no clock, no randomness; two runs are byte-identical.
 
-## Practice results (grade-local, FASE 8 final)
+## Practice results (grade-local, FASE 8 fallback — palette-only)
 
-- Score **783.767**, 8/8 answered, total **490,134 B**
-  (i001 10,880 · i002 42,312 · i003 89,038 · i004 97,098 · i005 14,513 ·
-  i006 159,556 · i007 54,336 · i008 22,401)
-- CPU ~54 s / 60 s wall (1 CPU), peak RSS ~462 MB / 512 MB, repo 178,205 B
+- Score **783.330**, 8/8 answered, total **490,526 B**
+  (i001 10,875 · i002 42,302 · i003 89,059 · i004 97,069 · i005 14,526 ·
+  i006 159,592 · i007 54,735 · i008 22,368)
+- CPU ~48–56 s / 60 s wall (1 CPU; VPS timing varies run to run),
+  peak RSS ~465–468 MB / 512 MB, repo 178,205 B
 
 ## Run it
 

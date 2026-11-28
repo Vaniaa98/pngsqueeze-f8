@@ -410,17 +410,15 @@ function compressImage(rgba: Uint8Array, width: number, height: number, effort: 
           tsIterations: 1,
         })
       : deflateOptimal(cand.data, {
-          // FASE 8 tournament config (pure-TS): iterations=4 activates the
-          // 4-basin tournament (threshold lowered 5->4), maxChain=512 is
-          // byte-identical to 2000 (ablation), settleRounds=2 is byte-
-          // identical to 1 (ablation). Measured net +0,437 poin for
-          // ~+5,7 dtk parse time (ablation on the fallback streams).
-          maxChain: 512,
-          iterations: 4,
+          // FASE 8 FALLBACK (palette-only, Ronde 8 parse config):
+          // iterations=1, maxChain=2000, settleRounds=1 (default).
+          // Tournament OFF — the 4-basin tournament (+0,437 poin) costs
+          // ~+5,7 dtk and pushed the final over the 60 s grader limit.
+          maxChain: 2000,
+          iterations: 1,
           optimal: true,
           stride,
           splitBytePos: splitCandidates(cand.data, stride),
-          settleRounds: 2,
         });
     const total = opt.length + chunkBytes(cand.form);
     if (total < winnerTotal) {
